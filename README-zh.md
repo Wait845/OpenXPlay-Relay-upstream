@@ -39,6 +39,17 @@ Android 构建以 Gradle 复合构建（composite build）的方式引入 DiPlay
 
 所有构建都使用 `stream.lock` 和 `diplay.lock` 中记录的 Stream 与 DiPlay 提交；本地检出不是该提交或有未提交改动时，Android 构建会给出警告（加 `-Prelay.strictSources=true` 则直接报错）。要升级锁定的提交，请先把新提交推送到该仓库的 `main`，再运行 `scripts/sources.sh bump stream`（或 `diplay`）并提交锁文件。
 
+## AirPlay 屏幕镜像（Linux，可选）
+
+Linux 中继还可以通过 AirPlay 屏幕镜像显示 iPhone 的屏幕，用于 CarPlay 不提供的应用。在“设置 › 输出”中打开 **AirPlay 屏幕镜像**（`airPlayMirror`，默认关闭；iPhone 列表中显示的名称为 `airPlayMirrorName`，默认 `OpenXPlay`）。iPhone 镜像期间，镜像画面和声音会在车机上替代 CarPlay；CarPlay 在后台继续运行，停止镜像后恢复显示。车机屏幕上的触摸不会控制 iPhone。
+
+- **要求：**`PATH` 上有 1.73 或更高版本的 [UxPlay](https://github.com/FDH2/UxPlay)（命令名 `uxplay`），以及它进行 H.264 RTP 打包、`udpsink`、`audioconvert` 和 `audioresample` 所需的 GStreamer 插件（多数发行版为 gst-plugins-base、-good 和 -bad），并用 Avahi 发布 mDNS。缺少 `uxplay` 时，管理页面中的开关不可用。
+- **支持范围：**屏幕镜像：H.264 画面直接转发、不重新编码，声音由 UxPlay 解码为 PCM 后转发。不支持 AirPlay 视频链接投送（例如视频应用里的 AirPlay 按钮）。
+- iOS 有时只建立纯音频的 AirPlay 会话，这时车机仍显示 CarPlay。请在控制中心重新选择“屏幕镜像”。
+- UxPlay 默认监听 TCP 和 UDP 端口 7300–7302（可在 `settings.json` 中用 `airPlayMirrorPort` 修改）；画面和声音只经本机回环 UDP 送到中继。
+
+UxPlay 是以 GPL-3.0 授权的独立程序；中继以外部进程方式启动它，既不链接也不随附分发它。
+
 ## 参与贡献
 
 贡献须遵循 [OpenXPlay 贡献者许可协议](https://github.com/OpenXPlay/OpenXPlay/blob/main/CLA.md)（协议文本为英文）。在任意一个 OpenXPlay 仓库的 pull request 里按提示回复一次即可，之后所有仓库的 CLA 检查都会通过。

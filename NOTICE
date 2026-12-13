@@ -66,6 +66,14 @@ Distributed builds combine this project with:
   interact with it remotely, including through a head-unit browser, must be
   offered its Corresponding Source.
 
+==== External Programs ====
+
+- UxPlay (https://github.com/FDH2/UxPlay), licensed under GPL-3.0. When AirPlay
+  screen mirroring is turned on, the Linux relay starts a separately installed
+  `uxplay` executable as an independent process and exchanges only RTP over
+  loopback UDP with it. UxPlay is neither linked into nor distributed with
+  OpenXPlay Relay.
+
 ==== Third-party Components ====
 
 - The CarPlay icon (android/app/src/main/res/drawable/ic_carplay.png)

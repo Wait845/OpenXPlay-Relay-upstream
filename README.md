@@ -39,6 +39,17 @@ The Android build includes DiPlay and Stream as Gradle composite builds. By defa
 
 Every build uses the Stream and DiPlay commits in `stream.lock` and `diplay.lock`; the Android build warns when your checkout is another commit or has uncommitted changes (`-Prelay.strictSources=true` makes that an error). To move a lock, push the new commit to that repository's `main`, then run `scripts/sources.sh bump stream` (or `diplay`) and commit the lock file.
 
+## AirPlay screen mirroring (Linux, optional)
+
+The Linux relay can also show an iPhone's screen through AirPlay Screen Mirroring, for apps that CarPlay does not offer. Turn on **AirPlay screen mirroring** under Settings › Output (`airPlayMirror`, off by default; the name the iPhone lists is `airPlayMirrorName`, default `OpenXPlay`). While an iPhone mirrors, the mirrored picture and its sound replace CarPlay on the head unit; CarPlay keeps running underneath and comes back when mirroring stops. Touch on the car screen does not control the iPhone.
+
+- **Requirements:** [UxPlay](https://github.com/FDH2/UxPlay) 1.73 or later as `uxplay` on `PATH`, with the GStreamer plugins it needs for H.264 RTP payloading, `udpsink`, `audioconvert` and `audioresample` (gst-plugins-base, -good and -bad on most distributions), and Avahi for its mDNS announcement. The admin page leaves the switch disabled while `uxplay` is missing.
+- **What works:** screen mirroring: the H.264 picture is passed on without re-encoding, the sound as PCM decoded by UxPlay. Not supported: AirPlay video URL handoff (for example from a video app's AirPlay button).
+- iOS sometimes starts an audio-only AirPlay session; the head unit keeps showing CarPlay then. Select Screen Mirroring again in Control Center.
+- UxPlay listens on TCP and UDP ports 7300–7302 by default (`airPlayMirrorPort` in `settings.json`); its picture and sound reach the relay over loopback UDP only.
+
+UxPlay is a separate program licensed under GPL-3.0; the relay starts it as an external process and neither links nor ships it.
+
 ## Contributing
 
 Contributions are accepted under the [OpenXPlay Contributor License Agreement](https://github.com/OpenXPlay/OpenXPlay/blob/main/CLA.md). Accept it
