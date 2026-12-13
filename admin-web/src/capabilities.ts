@@ -12,6 +12,8 @@ export function capabilityFieldVisible(key: string, status: Status): boolean {
 export function capabilityFieldEnabled(key: string, status: Status): boolean {
   if (status.platform !== 'linux') return true;
   if (key === 'playCarPlayAudio') return status.localAudio?.playbackAvailable === true;
+  // Stays switchable while on, so a relay without UxPlay can still turn it off.
+  if (key === 'airPlayMirror') return status.airPlayMirror?.available === true || status.airPlayMirror?.enabled === true;
   if (['microphoneSource', 'microphoneSourceEnabled'].includes(key)) return status.localAudio?.captureAvailable === true;
   const output = key === 'webTranscode' ? status.transcoding?.web : status.transcoding?.clink;
   if (['webTranscode', 'carlinkHevc', 'carlinkPictureSize'].includes(key)) {

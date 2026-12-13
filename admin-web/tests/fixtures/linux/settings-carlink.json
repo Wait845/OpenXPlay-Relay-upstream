@@ -1370,6 +1370,30 @@
     {
       "fields": [
         {
+          "hintKey": "hint.field.airPlayMirror",
+          "key": "airPlayMirror",
+          "labelKey": "field.airPlayMirror",
+          "type": "bool"
+        },
+        {
+          "hintKey": "hint.field.airPlayMirrorName",
+          "key": "airPlayMirrorName",
+          "labelKey": "field.airPlayMirrorName",
+          "type": "text",
+          "visibleWhen": {
+            "equals": [
+              true
+            ],
+            "key": "airPlayMirror"
+          }
+        }
+      ],
+      "id": "airplay",
+      "titleKey": "section.airplay"
+    },
+    {
+      "fields": [
+        {
           "hintKey": "hint.plugins",
           "key": "plugins",
           "labelKey": "field.plugins",
@@ -1386,6 +1410,8 @@
     }
   ],
   "values": {
+    "airPlayMirror": false,
+    "airPlayMirrorName": "OpenXPlay",
     "autoStart": true,
     "bootStart": true,
     "carBluetoothAudio": true,

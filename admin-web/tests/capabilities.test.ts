@@ -38,6 +38,17 @@ describe('Linux optional capabilities', () => {
     expect(capabilityFieldEnabled('microphoneSource', status)).toBe(false);
     expect(capabilityView(status, key => translate('en', key))).toContain('&lt;encoder&gt;');
   });
+  it('offers AirPlay mirroring only with UxPlay, yet lets a wanted mirror be turned off', () => {
+    const status = empty();
+    expect(capabilityFieldEnabled('airPlayMirror', status)).toBe(false);
+    status.airPlayMirror = { available: false, enabled: true, running: false, mirroring: false };
+    expect(capabilityFieldEnabled('airPlayMirror', status)).toBe(true);
+    status.airPlayMirror = { available: true, enabled: false, running: false, mirroring: false };
+    expect(capabilityFieldEnabled('airPlayMirror', status)).toBe(true);
+    expect(fieldRoute('airPlayMirror')).toBe('settings/output');
+    expect(fieldRoute('airPlayMirrorName')).toBe('settings/output');
+    expect(translate('zh-CN', 'hint.field.airPlayMirror')).toContain('UxPlay');
+  });
   it('keeps choices under the developer master and places them on Android-equivalent pages', () => {
     for (const key of ['webTranscode', 'playCarPlayAudio', 'microphoneSource', 'microphoneSourceEnabled']) expect(fieldEnabled(key, { developerActive: false })).toBe(false);
     expect(fieldEnabled('microphoneSource', { developerActive: true, microphoneSourceEnabled: false })).toBe(false);

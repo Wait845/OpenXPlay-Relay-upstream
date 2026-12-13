@@ -252,6 +252,8 @@ pub struct LinuxRelayAdmin {
     tesla: Mutex<crate::tesla_address::Session>,
     /// Selected direct Tesla SAN covered by the currently spawned receiver.
     receiver_tesla_tls: Mutex<Option<std::net::Ipv4Addr>>,
+    /// UxPlay while `airPlayMirror` is on; independent of the controller.
+    air_play_mirror: crate::air_play_mirror::AirPlayMirror,
 }
 /// The relay as the trusted-HTTPS worker sees it.
 struct RelayHost(std::sync::Weak<LinuxRelayAdmin>);
@@ -423,6 +425,11 @@ impl LinuxRelayAdmin {
         events
             .diagnostics
             .set_enabled(settings.effective_experimental().stall_watchdog);
+        let air_play_mirror = crate::air_play_mirror::AirPlayMirror::new(
+            input.clone(),
+            events.clone(),
+            runtime.root.clone(),
+        );
         Ok(Self {
             auto_start_gate: Mutex::new(auto_start_gate),
             arrival: Mutex::default(),
@@ -484,6 +491,7 @@ impl LinuxRelayAdmin {
             carlink_backoff: Mutex::default(),
             carlink_hevc_disabled: Arc::new(AtomicBool::new(false)),
             child_factory: Arc::new(ProcessChildFactory),
+            air_play_mirror,
             input,
             stream: Arc::new(stream),
             follow: Arc::new(Mutex::new(CarlinkFollow::default())),
@@ -2121,6 +2129,11 @@ impl LinuxRelayAdmin {
             std::time::Instant::now(),
             crate::platform::wall_clock().as_millis() as u64,
         );
+        if !self.closed.load(Ordering::Acquire) {
+            let config =
+                crate::air_play_mirror::MirrorConfig::from_settings(&self.settings.lock().unwrap());
+            self.air_play_mirror.reconcile(config);
+        }
         let inventory = self.inventory.get();
         let interfaces: Vec<_> = inventory.interfaces.iter().map(|interface| serde_json::json!({
             "interface":interface.name, "address":interface.mac, "state":interface.operstate,
@@ -2644,6 +2657,7 @@ impl LinuxRelayAdmin {
         if let Some(mut s) = self.supervisor.lock().unwrap().take() {
             s.stop();
         }
+        self.air_play_mirror.stop();
         let _ = self.stream.close();
         let _ = self.sink.close();
     }
@@ -3383,6 +3397,26 @@ pub fn settings_schema() -> Vec<Section> {
                 min: None,
                 max: None,
             }],
+        },
+        Section {
+            id: "airplay".into(),
+            title_key: "section.airplay".into(),
+            fields: [("airPlayMirror", "bool"), ("airPlayMirrorName", "text")]
+                .into_iter()
+                .map(|(key, kind)| Field {
+                    key: key.into(),
+                    field_type: kind.into(),
+                    label_key: format!("field.{key}"),
+                    hint_key: Some(format!("hint.field.{key}")),
+                    options: None,
+                    visible_when: (key == "airPlayMirrorName").then(|| VisibleWhen {
+                        key: "airPlayMirror".into(),
+                        equals: vec![true.into()],
+                    }),
+                    min: None,
+                    max: None,
+                })
+                .collect(),
         },
         Section {
             id: "plugins".into(),
@@ -4261,6 +4295,7 @@ impl RelayAdmin for LinuxRelayAdmin {
             admin_hotspot: Some(self.admin_hotspot.status()),
             host_capabilities: self.capabilities.get(),
             local_audio: crate::local_audio::devices(&self.runtime.root),
+            air_play_mirror: Some(self.air_play_mirror.status()),
             transcoding: serde_json::to_value(&*self.input.transcoding.lock().unwrap())
                 .unwrap_or_default(),
             wireless: Some({
@@ -9131,6 +9166,35 @@ esac
         assert!(!a.apply_pending.load(Ordering::Acquire));
         drop(launches);
         a.shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn air_play_mirror_applies_at_once_and_waits_for_uxplay() {
+        let (a, dir) = fake();
+        let update = |values: serde_json::Value| a.update(values.as_object().unwrap().clone());
+        assert!(matches!(
+            update(serde_json::json!({"airPlayMirror":true,"airPlayMirrorName":"Model Y"})),
+            AdminUpdate::AppliedNow
+        ));
+        assert!(matches!(
+            update(serde_json::json!({"airPlayMirrorName":""})),
+            AdminUpdate::Errors(_)
+        ));
+        let saved = Settings::load(&dir).unwrap();
+        assert!(saved.air_play_mirror);
+        assert_eq!(saved.air_play_mirror_name, "Model Y");
+        assert_eq!(a.settings().values["airPlayMirrorName"], "Model Y");
+        // No uxplay under the fake host root: wanted, but not started.
+        a.tick().unwrap();
+        assert_eq!(
+            a.status().air_play_mirror,
+            Some(serde_json::json!({
+                "available":false,"enabled":true,"running":false,"mirroring":false
+            }))
+        );
+        update(serde_json::json!({"airPlayMirror":false}));
+        a.tick().unwrap();
+        assert_eq!(a.status().air_play_mirror.unwrap()["enabled"], false);
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]

@@ -16,6 +16,12 @@
     "https://openxplay-car.local:6975/",
     "https://openxplay-admin.local:6975/"
   ],
+  "airPlayMirror": {
+    "available": false,
+    "enabled": false,
+    "mirroring": false,
+    "running": false
+  },
   "autoStartPaused": true,
   "carlink": {
     "appliedPicture": null,

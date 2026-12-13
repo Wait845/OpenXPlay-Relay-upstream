@@ -32,7 +32,7 @@ export function experimentalMarkup(fields: Field[], platform: Status['platform']
   return (master.length ? `<section class="inset-group settings-section">${master.map(renderField).join('')}</section>` : '') + groups.map(group => `<section class="inset-group settings-section">${groups.length > 1 ? `<h2>${group.version}</h2>` : ''}${group.fields.map(renderField).join('')}</section>`).join('');
 }
 export const pageKeys: Record<string, string[]> = {
-  output: ['output', 'wirelessDisplay', 'carlinkName', 'vehicleInformation', 'carlinkAutoReconnect', 'carlinkReconnectOnResize'],
+  output: ['output', 'wirelessDisplay', 'carlinkName', 'vehicleInformation', 'carlinkAutoReconnect', 'carlinkReconnectOnResize', 'airPlayMirror', 'airPlayMirrorName'],
   vehicle: [],
   'output/plugins': ['plugins', 'pluginsEnabled'],
   tesla: ['teslaBrowser', 'teslaVirtualAddress', 'teslaPublicAddress', 'teslaMirrorAddress', 'teslaAndroidAddress'],

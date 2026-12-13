@@ -771,6 +771,9 @@ impl AirPlayMirror {
     /// calls it on every tick and a settings change applies at once.
     pub fn reconcile(&self, config: Option<MirrorConfig>) {
         let mut running = self.running.lock().unwrap();
+        if config.is_none() {
+            *self.waiting.lock().unwrap() = None;
+        }
         if running.as_ref().map(|r| &r.config) == config.as_ref() {
             return;
         }
@@ -780,7 +783,6 @@ impl AirPlayMirror {
                 .emit("airplay-mirror", &serde_json::json!({"state":"off"}));
         }
         let Some(config) = config else {
-            *self.waiting.lock().unwrap() = None;
             return;
         };
         let now = Instant::now();
@@ -833,12 +835,12 @@ impl AirPlayMirror {
     pub fn stop(&self) {
         self.reconcile(None);
     }
-    /// For the admin page: whether UxPlay is installed and running, and an iPhone mirrors.
+    /// For the admin page: whether UxPlay is installed, wanted and running, and an iPhone mirrors.
     pub fn status(&self) -> serde_json::Value {
         let running = self.running.lock().unwrap();
         serde_json::json!({
             "available": self.available(),
-            "enabled": running.is_some(),
+            "enabled": running.is_some() || self.waiting.lock().unwrap().is_some(),
             "running": running.as_ref().is_some_and(|r| r.alive.load(Ordering::Acquire)),
             "mirroring": running
                 .as_ref()

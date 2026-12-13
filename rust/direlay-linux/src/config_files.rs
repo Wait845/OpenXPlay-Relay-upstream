@@ -721,7 +721,7 @@ fn import_key(
         "networkMode" => value
             .as_str()
             .is_some_and(|v| ["device-hotspot", "shared-wifi"].contains(&v)),
-        "carlinkName" | "carlinkModel" => value.as_str().is_some_and(|v| {
+        "carlinkName" | "carlinkModel" | "airPlayMirrorName" => value.as_str().is_some_and(|v| {
             !v.trim().is_empty() && v.len() <= 128 && !v.chars().any(char::is_control)
         }),
         "hotspotSsid" => value

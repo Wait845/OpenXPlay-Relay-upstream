@@ -48,6 +48,9 @@ pub struct AdminStatus {
     pub transcoding: Value,
     #[serde(default)]
     pub local_audio: crate::local_audio::Devices,
+    /// UxPlay availability and state: `available`, `enabled`, `running`, `mirroring`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub air_play_mirror: Option<Value>,
     /// Per-browser receiver diagnostics, only for `GET /status?diagnostics=1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receivers: Option<Vec<Value>>,

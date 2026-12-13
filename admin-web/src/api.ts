@@ -101,6 +101,7 @@ export interface Status {
     fullscreenExits: { time: number; client: string; report: Record<string, unknown> }[] };
   transcoding?: { web: TranscodeCapability; clink: TranscodeCapability };
   localAudio?: { playback: string[]; capture: string[]; playbackAvailable: boolean; captureAvailable: boolean };
+  airPlayMirror?: { available: boolean; enabled: boolean; running: boolean; mirroring: boolean };
   video?: VideoStatus; receivers?: ReceiverReport[]; bluetoothGuard?: BluetoothGuard;
   hotspot?: { security?: HotspotSecurity; supportedSecurity?: HotspotSecurity[]; hasPassword?: boolean; ssid: string; password: string; ip: string | null; active: boolean } | null; wifiControl?: boolean;
   wifiScanStale?: boolean; wifiProvisioning?: boolean; wifiClient?: WifiClient;
