@@ -49,6 +49,23 @@ impl KeyframeWatch {
         })
     }
 }
+/// A session's own state while an overlay (AirPlay screen mirroring) holds the screen. `id` is
+/// None once the session ended underneath; the rest still lets its source resume.
+#[derive(Default)]
+struct SuspendedSession {
+    id: Option<u64>,
+    latest: Option<u64>,
+    control: Option<Arc<dyn SessionControl>>,
+    recovery: BTreeMap<u16, Arc<dyn Fn() + Send + Sync>>,
+    keys: Option<Arc<dyn Fn(u16, bool) -> bool + Send + Sync>>,
+    microphones: BTreeMap<u16, Arc<dyn MicrophoneUplink>>,
+    /// Keyed declarations; publishes while suspended update them, frames are dropped.
+    declarations: BTreeMap<String, Message>,
+    active: bool,
+    playback: Option<PlaybackToken>,
+    video_frames: u64,
+    video_bytes: u64,
+}
 /// A codec write prepared under the input lock and performed after releasing it.
 struct CodecWrite {
     path: std::path::PathBuf,
@@ -100,6 +117,13 @@ pub(crate) struct InputState {
     codec_setting: String,
     /// A controller has applied `applied_video`.
     video_configured: bool,
+    /// The session an overlay preempted, reinstated when the overlay ends.
+    suspended: Option<SuspendedSession>,
+    /// The current session is an overlay above `suspended`.
+    pub(crate) overlay: bool,
+    /// The current session's id on the wire when it differs from `current`. Stream ignores
+    /// session ids below the last one, so a reinstated session continues under a fresh id.
+    pub(crate) wire: Option<u64>,
 }
 #[derive(Default)]
 pub(crate) struct CodecRestarts {
@@ -218,13 +242,17 @@ impl DiPlayInput {
             auto_video: Default::default(),
             codec_setting: "auto".into(),
             video_configured: false,
+            suspended: None,
+            overlay: false,
+            wire: None,
         }));
         let startup_state = Arc::downgrade(&state);
         events.startup_listener(Arc::new(move |reason| {
             if let Some(state)=startup_state.upgrade() {
                 let mut s=state.lock().unwrap();
-                if !s.startup_status || s.active && !matches!(reason,"failed"|"disconnected") { return; }
-                let id=s.current.unwrap_or(s.generation+1);
+                // Startup reasons describe CarPlay, never an overlay above it.
+                if !s.startup_status || s.overlay || s.active && !matches!(reason,"failed"|"disconnected") { return; }
+                let id=s.current.map_or(s.generation+1, |id| s.wire.unwrap_or(id));
                 Self::publish_locked(&mut s,"0-session",Message::Json(serde_json::json!({"type":"session","session":{"id":id.to_string(),"phase":"CONNECTING","reason":format!("startup/{reason}")}})));
             }
         }));
@@ -405,7 +433,9 @@ impl DiPlayInput {
     /// Falls back to H.264 when an H.265 key frame is still missing after the timeout.
     fn poll_keyframe_watchdog(&self, s: &mut InputState) -> Option<CodecWrite> {
         let watch = s.keyframe_watch.as_ref()?;
-        if s.codec_setting != "auto"
+        // An overlay's key frames say nothing about the CarPlay codec.
+        if s.overlay
+            || s.codec_setting != "auto"
             || s.applied_video.codec != VideoCodec::H265
             || s.hevc_failed
             || s.requested_end
@@ -437,6 +467,24 @@ impl DiPlayInput {
     pub fn stop(&self) -> Result<()> {
         self.expect_stop();
         self.session_context(false);
+        let suspended = {
+            let s = self.state.lock().unwrap();
+            s.overlay
+                .then(|| s.suspended.as_ref().and_then(|saved| saved.id))
+        };
+        // The controller stops underneath an overlay: only its own session goes.
+        if let Some(suspended) = suspended {
+            if let Some(id) = suspended {
+                self.end(id)?;
+            }
+            if let Some(saved) = self.state.lock().unwrap().suspended.as_mut() {
+                saved.control = None;
+                saved.keys = None;
+                saved.latest = None;
+                saved.recovery.clear();
+            }
+            return Ok(());
+        }
         let id = self.state.lock().unwrap().current;
         if let Some(id) = id {
             self.end(id)?;
@@ -448,9 +496,30 @@ impl DiPlayInput {
         s.recovery.clear();
         Ok(())
     }
+    fn media_keys(
+        control: Arc<dyn SessionControl>,
+    ) -> Arc<dyn Fn(u16, bool) -> bool + Send + Sync> {
+        Arc::new(
+            move |key, down| match crate::carplay_policy::media_button(key) {
+                Some(index) => !down || control.send_media_button(index).unwrap_or(false),
+                None => false,
+            },
+        )
+    }
+    fn session_message(id: u64, phase: &str, reason: Option<&str>) -> Message {
+        Message::Json(
+            serde_json::json!({"type":"session","session":{"id":id.to_string(),"phase":phase,"reason":reason}}),
+        )
+    }
     pub fn begin(&self, control: Arc<dyn SessionControl>) -> Result<u64> {
         self.expect_stop();
-        let current = self.state.lock().unwrap().current;
+        let (current, overlay) = {
+            let s = self.state.lock().unwrap();
+            (s.current, s.overlay)
+        };
+        if overlay {
+            return Ok(self.begin_suspended(control));
+        }
         if let Some(id) = current {
             self.end(id)?;
         }
@@ -460,14 +529,9 @@ impl DiPlayInput {
         let id = s.generation;
         s.current = Some(id);
         s.latest = Some(id);
+        s.wire = None;
+        s.keys = Some(Self::media_keys(control.clone()));
         s.control = Some(control);
-        let media = s.control.clone().unwrap();
-        s.keys = Some(Arc::new(
-            move |key, down| match crate::carplay_policy::media_button(key) {
-                Some(index) => !down || media.send_media_button(index).unwrap_or(false),
-                None => false,
-            },
-        ));
         s.active = false;
         Self::reset_video_session(&mut s);
         s.playback = None;
@@ -486,13 +550,157 @@ impl DiPlayInput {
             .milestone(crate::boot_timing::Milestone::SessionConnecting);
         Ok(id)
     }
+    /// A new session that starts while an overlay holds the screen waits underneath it.
+    fn begin_suspended(&self, control: Arc<dyn SessionControl>) -> u64 {
+        let (id, old) = {
+            let mut s = self.state.lock().unwrap();
+            Self::capture_experiments(&mut s, &self.events);
+            s.generation += 1;
+            let id = s.generation;
+            s.requested_end = false;
+            let declarations = BTreeMap::from([(
+                "0-session".to_owned(),
+                Self::session_message(id, "CONNECTING", None),
+            )]);
+            let old = s.suspended.replace(SuspendedSession {
+                id: Some(id),
+                latest: Some(id),
+                keys: Some(Self::media_keys(control.clone())),
+                control: Some(control),
+                declarations,
+                ..Default::default()
+            });
+            (id, old)
+        };
+        for m in old.iter().flat_map(|old| old.microphones.values()) {
+            let _ = m.close();
+        }
+        self.events
+            .milestone(crate::boot_timing::Milestone::SessionConnecting);
+        id
+    }
+    /// Starts an overlay session (AirPlay screen mirroring) above the current one, which is
+    /// suspended rather than ended and comes back when the overlay ends. `recovery` answers the
+    /// overlay's key-frame requests. Touch and keys stay with no one until then.
+    pub fn begin_overlay(
+        &self,
+        control: Arc<dyn SessionControl>,
+        recovery: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<u64> {
+        let previous = {
+            let s = self.state.lock().unwrap();
+            s.overlay.then_some(s.current).flatten()
+        };
+        if let Some(id) = previous {
+            self.end(id)?;
+        }
+        let id = {
+            let mut s = self.state.lock().unwrap();
+            let s = &mut *s;
+            let keys: Vec<_> = s
+                .declarations
+                .keys()
+                .filter(|key| !key.starts_with("display-"))
+                .cloned()
+                .collect();
+            let declarations = keys
+                .iter()
+                .filter_map(|key| s.declarations.remove_entry(key))
+                .collect();
+            let saved = SuspendedSession {
+                id: s.current.take(),
+                latest: s.latest.take(),
+                control: s.control.take(),
+                recovery: std::mem::take(&mut s.recovery),
+                keys: s.keys.take(),
+                microphones: std::mem::take(&mut s.microphones),
+                declarations,
+                active: std::mem::take(&mut s.active),
+                playback: s.playback.take(),
+                video_frames: std::mem::take(&mut s.video_frames),
+                video_bytes: std::mem::take(&mut s.video_bytes),
+            };
+            s.suspended = Some(saved);
+            s.overlay = true;
+            s.wire = None;
+            // A preempted session neither waits for its key frame nor counts as an early drop.
+            s.keyframe_watch = None;
+            s.first_hevc_format = None;
+            s.generation += 1;
+            let id = s.generation;
+            s.current = Some(id);
+            s.latest = Some(id);
+            s.control = Some(control);
+            s.recovery.insert(0, recovery);
+            Self::publish_locked(
+                s,
+                "0-session",
+                Self::session_message(id, "CONNECTING", None),
+            );
+            id
+        };
+        let mut f = self.events.facts.lock().unwrap();
+        f.picture_on_car = false;
+        f.session = Some(id);
+        Ok(id)
+    }
+    /// Announces the overlay's picture once its first video format is published.
+    pub fn activate_overlay(&self, id: u64) {
+        let mut s = self.state.lock().unwrap();
+        if s.overlay && s.current == Some(id) && !s.active {
+            s.active = true;
+            Self::publish_locked(
+                &mut s,
+                "0-session",
+                Self::session_message(id, "ACTIVE", None),
+            );
+        }
+    }
+    /// Routes a key-frame handler to `id`, also while an overlay suspends that session.
+    pub(crate) fn set_recovery(&self, id: u64, screen: u16, handler: Arc<dyn Fn() + Send + Sync>) {
+        let mut s = self.state.lock().unwrap();
+        if s.latest == Some(id) {
+            s.recovery.insert(screen, handler);
+        } else if let Some(saved) = s
+            .suspended
+            .as_mut()
+            .filter(|saved| saved.latest == Some(id))
+        {
+            saved.recovery.insert(screen, handler);
+        }
+    }
     pub(crate) fn resume(&self, id: u64) -> u64 {
         let mut s = self.state.lock().unwrap();
+        if s.overlay {
+            let next = s.generation + 1;
+            let Some(saved) = s
+                .suspended
+                .as_mut()
+                .filter(|saved| saved.id.is_none() && saved.latest == Some(id))
+            else {
+                return id;
+            };
+            saved.id = Some(next);
+            saved.latest = Some(next);
+            saved.active = false;
+            saved.video_frames = 0;
+            saved.video_bytes = 0;
+            saved.declarations = BTreeMap::from([(
+                "0-session".to_owned(),
+                Self::session_message(next, "CONNECTING", None),
+            )]);
+            s.generation = next;
+            drop(s);
+            self.events
+                .milestone(crate::boot_timing::Milestone::SessionConnecting);
+            return next;
+        }
         if s.current.is_none() && s.latest == Some(id) {
             s.generation += 1;
             let next = s.generation;
             s.latest = Some(next);
             s.current = Some(next);
+            s.wire = None;
             s.active = false;
             Self::reset_video_session(&mut s);
             s.declarations.retain(|key, _| key.starts_with("display-"));
@@ -512,12 +720,41 @@ impl DiPlayInput {
         id
     }
     pub fn end(&self, id: u64) -> Result<()> {
+        let suspended = {
+            let mut s = self.state.lock().unwrap();
+            s.suspended
+                .as_mut()
+                .filter(|saved| saved.id == Some(id))
+                .map(|saved| {
+                    saved.id = None;
+                    saved.active = false;
+                    saved.playback = None;
+                    saved.declarations.clear();
+                    std::mem::take(&mut saved.microphones)
+                })
+        };
+        // Ended underneath an overlay: the browser never saw it go, so there is nothing to publish.
+        if let Some(microphones) = suspended {
+            self.events
+                .facts
+                .lock()
+                .unwrap()
+                .iphone
+                .session_since_millis = None;
+            for m in microphones.values() {
+                let _ = m.close();
+            }
+            return Ok(());
+        }
         let write;
+        let overlay;
+        let reinstated;
         let (microphones, summary) = {
             let mut s = self.state.lock().unwrap();
             if s.current != Some(id) {
                 return Ok(());
             }
+            overlay = s.overlay;
             write = self.record_video_end(&mut s);
             let keys: Vec<_> = s
                 .declarations
@@ -539,28 +776,56 @@ impl DiPlayInput {
                     Self::publish_locked(&mut s, "", Message::Json(v));
                 }
             }
-            Self::publish_locked(
-                &mut s,
-                "0-session",
-                Message::Json(
-                    serde_json::json!({"type":"session","session":{"id":id.to_string(),"phase":"ENDED"}}),
-                ),
-            );
-            s.current = None;
-            s.active = false;
-            s.playback = None;
             let summary = s
                 .keyframe_watch
                 .take()
                 .and_then(|w| w.summary((self.clock)(), "still missing at session end"));
-            (std::mem::take(&mut s.microphones), summary)
+            let microphones = std::mem::take(&mut s.microphones);
+            let saved = if overlay {
+                s.overlay = false;
+                s.suspended.take()
+            } else {
+                None
+            };
+            reinstated = match saved {
+                Some(saved) if saved.id.is_some() => Some(Self::reinstate(&mut s, saved)),
+                saved => {
+                    let wire = s.wire.take().unwrap_or(id);
+                    Self::publish_locked(
+                        &mut s,
+                        "0-session",
+                        Message::Json(
+                            serde_json::json!({"type":"session","session":{"id":wire.to_string(),"phase":"ENDED"}}),
+                        ),
+                    );
+                    s.current = None;
+                    s.active = false;
+                    s.playback = None;
+                    // The session underneath ended earlier; its source may still resume it.
+                    if let Some(saved) = saved {
+                        s.latest = saved.latest;
+                        s.control = saved.control;
+                        s.recovery = saved.recovery;
+                        s.keys = saved.keys;
+                    }
+                    None
+                }
+            };
+            (microphones, summary)
         };
         self.persist_codec(write);
         {
             let mut f = self.events.facts.lock().unwrap();
             f.picture_on_car = false;
-            f.session = None;
-            f.iphone.session_since_millis = None;
+            f.session = reinstated;
+            // An overlay is not the iPhone's CarPlay session.
+            if !overlay {
+                f.iphone.session_since_millis = None;
+            }
+        }
+        if reinstated.is_some() {
+            // The suspended source kept streaming into the void; ask it for a fresh picture.
+            let _ = self.request_keyframe(0);
         }
         if let Some(line) = summary {
             self.events.log(&line);
@@ -569,6 +834,36 @@ impl DiPlayInput {
             let _ = m.close();
         }
         Ok(())
+    }
+    /// Brings a suspended session back to the screen under a fresh wire id and replays its
+    /// declarations; returns that id.
+    fn reinstate(s: &mut InputState, saved: SuspendedSession) -> u64 {
+        s.generation += 1;
+        let wire = s.generation;
+        s.current = saved.id;
+        s.latest = saved.latest;
+        s.wire = Some(wire);
+        s.control = saved.control;
+        s.recovery = saved.recovery;
+        s.keys = saved.keys;
+        s.microphones = saved.microphones;
+        s.playback = saved.playback;
+        s.video_frames = saved.video_frames;
+        s.video_bytes = saved.video_bytes;
+        // A format declared while suspended makes it as good as active.
+        s.active = saved.active
+            || saved
+                .declarations
+                .get("1-video-0")
+                .is_some_and(|m| matches!(m, Message::Json(v) if v["format"].is_object()));
+        let phase = if s.active { "ACTIVE" } else { "CONNECTING" };
+        Self::publish_locked(s, "0-session", Self::session_message(wire, phase, None));
+        for (key, m) in saved.declarations {
+            if key != "0-session" {
+                Self::publish_locked(s, &key, m);
+            }
+        }
+        wire
     }
     pub(crate) fn publish_locked(s: &mut InputState, key: &str, m: Message) {
         if !key.is_empty() {
@@ -585,6 +880,11 @@ impl DiPlayInput {
         {
             let mut s = self.state.lock().unwrap();
             if s.current != Some(id) {
+                if let Some(saved) = s.suspended.as_mut().filter(|saved| saved.id == Some(id)) {
+                    if !key.is_empty() {
+                        saved.declarations.insert(key.into(), m);
+                    }
+                }
                 return;
             }
             if matches!(&m, Message::Json(v) if v["type"] == "video-format" && v["screen"] == 0 && v["format"]["codec"] == "H265")
@@ -1037,7 +1337,7 @@ impl DiPlayInput {
                 let session = event["session"]
                     .as_u64()
                     .or_else(|| event["session"].as_str().and_then(|s| s.parse().ok()));
-                event["screen"].as_u64().unwrap_or(0) == 0 && session == Some(id)
+                event["screen"].as_u64().unwrap_or(0) == 0 && session == Some(s.wire.unwrap_or(id))
             } else if event["type"] == "media-stats" {
                 let n = event["liveFrames"].as_u64().unwrap_or(0);
                 let grew = n > s.carlink_frames;
@@ -1064,7 +1364,7 @@ impl DiPlayInput {
         let mut facts = self.events.runtime_path_facts();
         let d = self.display.lock().unwrap();
         let s = self.state.lock().unwrap();
-        facts.session = s.current;
+        facts.session = s.current.map(|id| s.wire.unwrap_or(id));
         facts.saved_screen = d.saved.head_unit.as_ref().map(|h| crate::display::Size {
             width: h.screen.width,
             height: h.screen.height,

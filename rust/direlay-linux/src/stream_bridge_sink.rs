@@ -39,7 +39,8 @@ impl StreamBridgeSink {
         events: Arc<JsonEvents>,
     ) -> Self {
         let session = input.begin(control).expect("begin session");
-        {
+        // A session that starts under an overlay is not on the screen yet.
+        if input.state.lock().unwrap().current == Some(session) {
             let mut f = events.facts.lock().unwrap();
             f.picture_on_car = false;
             f.session = Some(session);
@@ -155,11 +156,12 @@ impl MediaSink for StreamBridgeSink {
                     let mut input = self.input.state.lock().unwrap();
                     if input.current == Some(s.session) && !input.active {
                         input.active = true;
+                        let wire = input.wire.unwrap_or(s.session);
                         DiPlayInput::publish_locked(
                             &mut input,
                             "0-session",
                             Message::Json(
-                                serde_json::json!({"type":"session","session":{"id":s.session.to_string(),"phase":"ACTIVE"}}),
+                                serde_json::json!({"type":"session","session":{"id":wire.to_string(),"phase":"ACTIVE"}}),
                             ),
                         );
                         drop(input);
@@ -252,10 +254,7 @@ impl MediaSink for StreamBridgeSink {
                 }
             });
             let id = self.state.lock().unwrap().session;
-            let mut s = self.input.state.lock().unwrap();
-            if s.latest == Some(id) {
-                s.recovery.insert(0, handler.clone());
-            }
+            self.input.set_recovery(id, 0, handler.clone());
         }
         self.delegate.set_video_recovery_handler(kind, handler)
     }

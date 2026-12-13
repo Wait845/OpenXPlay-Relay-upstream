@@ -527,3 +527,205 @@ fn replacement_requires_its_own_playback_proof_and_resets_path_picture() {
     assert!(!f.input.receiver_playback(&stats(new_id)));
     f.picture(false);
 }
+
+fn sessions(messages: &[Message]) -> Vec<(String, String)> {
+    messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::Json(v) if v["type"] == "session" => Some((
+                v["session"]["id"].as_str().unwrap().to_owned(),
+                v["session"]["phase"].as_str().unwrap().to_owned(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+/// An overlay such as AirPlay screen mirroring, whose key-frame requests are counted.
+fn overlay(f: &Fixture) -> (u64, Arc<AtomicUsize>) {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    let id = f
+        .input
+        .begin_overlay(
+            Arc::new(Control::default()),
+            Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .unwrap();
+    (id, requests)
+}
+fn wait_for(calls: &AtomicUsize, n: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while calls.load(Ordering::SeqCst) < n {
+        assert!(std::time::Instant::now() < deadline, "no key-frame request");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn overlay_suspends_carplay_and_reinstates_it_under_a_fresh_wire_id() {
+    let f = Fixture::new();
+    let control = Arc::new(Control::default());
+    let carplay = f.bridge(control.clone());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    carplay.set_video_recovery_handler(
+        110,
+        Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    carplay.on_screen_stream_active(110, true);
+    configure(&carplay);
+    frame(&carplay, 1);
+    let id = f.current();
+    f.drain();
+
+    let (layer, layer_requests) = overlay(&f);
+    assert!(layer > id);
+    // CarPlay never ends in the browser's eyes; the overlay simply replaces it.
+    assert_eq!(
+        sessions(&f.drain()),
+        [(layer.to_string(), "CONNECTING".into())]
+    );
+    assert!(!f
+        .input
+        .state
+        .lock()
+        .unwrap()
+        .declarations
+        .contains_key("1-video-0"));
+    assert!(f.input.session_active());
+    assert_eq!(f.input.runtime_path_facts().session, Some(layer));
+    f.input.activate_overlay(layer);
+    f.phase(layer, "ACTIVE");
+    assert_eq!(sessions(&f.drain()), [(layer.to_string(), "ACTIVE".into())]);
+    // The overlay owns key frames; touch and keys reach no one.
+    assert!(f.input.request_keyframe(0).unwrap());
+    wait_for(&layer_requests, 1);
+    assert!(!f.input.key(7, true).unwrap());
+    assert!(control.keys.lock().unwrap().is_empty());
+    // CarPlay's startup reasons do not disturb the overlay.
+    f.events
+        .emit("stage", &json!({"stage":"ConnectingBluetooth"}));
+    assert!(f.drain().is_empty());
+
+    // While suspended, CarPlay's frames are dropped and its new format is only remembered.
+    frame(&carplay, 2);
+    let rotated = [
+        1, 0x42, 0xc0, 0x1e, 0xff, 0xe1, 0, 9, 0x67, 0x42, 0xc0, 0x1e, 0xf4, 5, 1, 0xec, 0x80, 1,
+        0, 4, 0x68, 0xce, 0x3c, 0x81,
+    ];
+    carplay.on_video_config(110, &rotated).unwrap();
+    assert!(f.drain().is_empty());
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+    f.input.end(layer).unwrap();
+    let messages = f.drain();
+    let ids = sessions(&messages);
+    let (wire, phase) = ids.last().unwrap().clone();
+    let wire: u64 = wire.parse().unwrap();
+    assert!(wire > layer, "Stream ignores older session ids");
+    assert_eq!(phase, "ACTIVE");
+    assert!(ids.iter().all(|(_, phase)| phase != "ENDED"));
+    let formats: Vec<_> = messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::Json(v) if v["type"] == "video-format" => Some(v.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        formats.last().unwrap()["format"]["config"],
+        base64(&rotated)
+    );
+    f.phase(wire, "ACTIVE");
+    // The picture comes back at once: CarPlay is asked for a key frame.
+    wait_for(&requests, 1);
+    assert_eq!(f.current(), id);
+    assert_eq!(f.input.runtime_path_facts().session, Some(wire));
+    frame(&carplay, 3);
+    assert_eq!(video_payloads(&f.drain()), [vec![0, 0, 0, 2, 0x65, 3]]);
+    assert!(f.input.key(7, true).unwrap());
+    assert_eq!(*control.keys.lock().unwrap(), [3]);
+    assert_eq!(f.input.video_status()["frames"], 2);
+
+    // Ending CarPlay now reports the id the browser knows.
+    carplay.on_screen_stream_active(110, false);
+    assert_eq!(sessions(&f.drain()), [(wire.to_string(), "ENDED".into())]);
+}
+
+#[test]
+fn carplay_ending_and_restarting_under_an_overlay_stays_hidden() {
+    let f = Fixture::new();
+    let old = f.bridge(Arc::new(Control::default()));
+    old.on_screen_stream_active(110, true);
+    configure(&old);
+    let (layer, _) = overlay(&f);
+    f.drain();
+
+    // The controller restarts CarPlay while the iPhone mirrors: nothing reaches the browser.
+    old.on_screen_stream_active(110, false);
+    f.input.stop().unwrap();
+    let control = Arc::new(Control::default());
+    let new = f.bridge(control.clone());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    new.set_video_recovery_handler(
+        110,
+        Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    new.on_screen_stream_active(110, true);
+    assert!(f.drain().is_empty());
+    assert_eq!(f.current(), layer);
+    assert_eq!(f.input.runtime_path_facts().session, Some(layer));
+    configure(&new);
+    frame(&new, 1);
+    assert!(f.drain().is_empty());
+
+    f.input.end(layer).unwrap();
+    let ids = sessions(&f.drain());
+    let (wire, phase) = ids.last().unwrap();
+    assert!(wire.parse::<u64>().unwrap() > layer);
+    assert_eq!(phase, "ACTIVE");
+    wait_for(&requests, 1);
+    frame(&new, 2);
+    assert_eq!(video_payloads(&f.drain()).len(), 1);
+    assert!(f.input.key(8, true).unwrap());
+    assert_eq!(*control.keys.lock().unwrap(), [4]);
+}
+
+#[test]
+fn overlay_without_carplay_underneath_ends_and_leaves_carplay_resumable() {
+    let f = Fixture::new();
+    let carplay = f.bridge(Arc::new(Control::default()));
+    carplay.on_screen_stream_active(110, true);
+    configure(&carplay);
+    let id = f.current();
+    carplay.on_screen_stream_active(110, false);
+    let (layer, _) = overlay(&f);
+    f.input.end(layer).unwrap();
+    assert_eq!(
+        sessions(&f.drain()).last().unwrap(),
+        &(layer.to_string(), "ENDED".into())
+    );
+    assert!(!f.input.session_active());
+    // CarPlay's screen stream comes back as usual.
+    carplay.on_screen_stream_active(110, true);
+    let next = f.current();
+    assert!(next > layer && next != id);
+    f.phase(next, "CONNECTING");
+
+    // A CarPlay session ending under an overlay disappears silently, then the overlay ends.
+    let (layer, _) = overlay(&f);
+    f.drain();
+    carplay.on_screen_stream_active(110, false);
+    assert!(f.drain().is_empty());
+    f.input.end(layer).unwrap();
+    assert_eq!(sessions(&f.drain()), [(layer.to_string(), "ENDED".into())]);
+    carplay.on_screen_stream_active(110, true);
+    assert!(f.current() > layer);
+}
