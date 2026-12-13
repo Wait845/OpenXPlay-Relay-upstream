@@ -507,9 +507,12 @@ impl DiPlayInput {
         )
     }
     fn session_message(id: u64, phase: &str, reason: Option<&str>) -> Message {
-        Message::Json(
-            serde_json::json!({"type":"session","session":{"id":id.to_string(),"phase":phase,"reason":reason}}),
-        )
+        // oxp-wire rejects `"reason": null`; leave the field out when there is none.
+        let mut session = serde_json::json!({"id":id.to_string(),"phase":phase});
+        if let Some(reason) = reason {
+            session["reason"] = reason.into();
+        }
+        Message::Json(serde_json::json!({"type":"session","session":session}))
     }
     pub fn begin(&self, control: Arc<dyn SessionControl>) -> Result<u64> {
         self.expect_stop();

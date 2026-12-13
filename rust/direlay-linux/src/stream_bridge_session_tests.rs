@@ -63,7 +63,14 @@ impl Fixture {
         assert_eq!(v["session"]["phase"], phase);
     }
     fn drain(&self) -> Vec<Message> {
-        self.rx.try_iter().collect()
+        let messages: Vec<Message> = self.rx.try_iter().collect();
+        // Stream drops the producer connection on any message it cannot validate.
+        for m in &messages {
+            if let Message::Json(v) = m {
+                oxp_wire::validate_json(v).unwrap_or_else(|e| panic!("invalid wire message {v}: {e}"));
+            }
+        }
+        messages
     }
     fn picture(&self, expected: bool) {
         let facts = self.input.runtime_path_facts();
