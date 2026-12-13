@@ -122,6 +122,12 @@ pub struct Settings {
     pub carlink_ports: BTreeMap<String, u16>,
     /// Offer the iPhone no CarPlay audio, so music, navigation and calls stay on its Bluetooth link with the car.
     pub car_bluetooth_audio: bool,
+    /// Show an iPhone's AirPlay screen mirroring in the car browser, through UxPlay on PATH.
+    pub air_play_mirror: bool,
+    /// The receiver name iPhones list under Screen Mirroring.
+    pub air_play_mirror_name: String,
+    /// UxPlay's base port: TCP and UDP on it and the next two; only in settings.json.
+    pub air_play_mirror_port: u16,
     /// Keys this version does not know, written by a newer relay. Kept and saved back unchanged, so
     /// the relay still starts after a rollback and the newer relay finds its values again.
     #[serde(flatten)]
@@ -212,6 +218,9 @@ impl Default for Settings {
             carlink_pin: None,
             carlink_ports: BTreeMap::new(),
             car_bluetooth_audio: true,
+            air_play_mirror: false,
+            air_play_mirror_name: "OpenXPlay".into(),
+            air_play_mirror_port: crate::air_play_mirror::DEFAULT_PORT,
             unknown: BTreeMap::new(),
         }
     }
@@ -529,6 +538,7 @@ impl Settings {
         for (key, value) in [
             ("carlinkName", &self.carlink_name),
             ("carlinkModel", &self.carlink_model),
+            ("airPlayMirrorName", &self.air_play_mirror_name),
         ] {
             if !(1..=128).contains(&value.len()) || value.chars().any(char::is_control) {
                 return Err(invalid(key));
@@ -548,6 +558,12 @@ impl Settings {
         }
         if self.receiver_port == 0 || self.receiver_port == 6975 {
             return Err(invalid("Invalid receiverPort"));
+        }
+        if !(1024..=65533).contains(&self.air_play_mirror_port)
+            || (self.air_play_mirror_port..=self.air_play_mirror_port + 2)
+                .any(|p| p == 6975 || p == self.receiver_port)
+        {
+            return Err(invalid("Invalid airPlayMirrorPort"));
         }
         let mut ids = std::collections::BTreeSet::new();
         if self
@@ -746,6 +762,43 @@ mod tests {
         .unwrap();
         assert!(!aliases.boot_start && aliases.auto_start);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn air_play_mirror_defaults_off_validates_and_round_trips() {
+        let defaults = Settings::default();
+        let json = serde_json::to_value(&defaults).unwrap();
+        assert_eq!(json["airPlayMirror"], false);
+        assert_eq!(json["airPlayMirrorName"], "OpenXPlay");
+        assert_eq!(json["airPlayMirrorPort"], 7300);
+        let dir = std::env::temp_dir().join(format!(
+            "airplay-settings-{}",
+            crate::admin::auth::random_hex(8).unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = Settings {
+            air_play_mirror: true,
+            air_play_mirror_name: "Model Y 车机".into(),
+            air_play_mirror_port: 7400,
+            ..defaults.clone()
+        };
+        settings.save(&dir).unwrap();
+        let loaded = Settings::load(&dir).unwrap();
+        assert!(loaded.air_play_mirror);
+        assert_eq!(loaded.air_play_mirror_name, "Model Y 车机");
+        assert_eq!(loaded.air_play_mirror_port, 7400);
+        std::fs::remove_dir_all(dir).unwrap();
+        for invalid in [
+            serde_json::json!({"airPlayMirrorName":""}),
+            serde_json::json!({"airPlayMirrorName":"a\nb"}),
+            serde_json::json!({"airPlayMirrorName":"x".repeat(129)}),
+            serde_json::json!({"airPlayMirrorPort":80}),
+            serde_json::json!({"airPlayMirrorPort":65534}),
+            serde_json::json!({"airPlayMirrorPort":6973}),
+            serde_json::json!({"airPlayMirrorPort":8442}),
+        ] {
+            let settings: Settings = serde_json::from_value(invalid.clone()).unwrap();
+            assert!(settings.validate().is_err(), "{invalid}");
+        }
     }
     #[test]
     fn linux_car_settings_defaults_validation_and_round_trip() {

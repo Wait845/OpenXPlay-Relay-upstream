@@ -94,6 +94,8 @@ pub use stream_bridge_sink::StreamBridgeSink;
 pub use stream_connection::StreamConnection;
 
 pub mod admin;
+/// AirPlay screen mirroring through UxPlay, an external receiver.
+pub mod air_play_mirror;
 pub mod bluetooth_guard;
 pub mod bluetooth_wake;
 pub mod boot_timing;

@@ -161,12 +161,35 @@ pub fn probe_wifi(runner: &dyn CommandRunner, root: &Path, interface: &str) -> W
         hotspot_security,
     }
 }
+/// Whether `name` is an executable file in one of the `path` directories under `root`; None
+/// when a directory cannot be read.
+pub fn tool_present(root: &Path, path: &std::ffi::OsStr, name: &str) -> Option<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut present = Some(false);
+    for dir in std::env::split_paths(path) {
+        let file = root.join(dir.strip_prefix("/").unwrap_or(&dir)).join(name);
+        match std::fs::metadata(file) {
+            Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {
+                return Some(true);
+            }
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(_) => {
+                present = None;
+            }
+        }
+    }
+    present
+}
 pub fn detect_tools(
     runner: &dyn CommandRunner,
     root: &Path,
     path: &std::ffi::OsStr,
 ) -> BTreeMap<String, Tool> {
-    use std::os::unix::fs::PermissionsExt;
     [
         "nmcli",
         "iw",
@@ -175,31 +198,19 @@ pub fn detect_tools(
         "hciconfig",
         "btmgmt",
         "bluetoothctl",
+        "uxplay",
     ]
     .into_iter()
     .map(|name| {
-        let mut present = Some(false);
-        for dir in std::env::split_paths(path) {
-            let file = root.join(dir.strip_prefix("/").unwrap_or(&dir)).join(name);
-            match std::fs::metadata(file) {
-                Ok(m) if m.is_file() && m.permissions().mode() & 0o111 != 0 => {
-                    present = Some(true);
-                    break;
-                }
-                Ok(_) => {}
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) => {}
-                Err(_) => {
-                    present = None;
-                }
-            }
-        }
-        let version = (present == Some(true) && name == "nmcli")
-            .then(|| run(runner, &[name, "--version"]))
-            .flatten()
+        let present = tool_present(root, path, name);
+        let flag = match name {
+            "nmcli" => Some("--version"),
+            "uxplay" => Some("-v"),
+            _ => None,
+        };
+        let version = flag
+            .filter(|_| present == Some(true))
+            .and_then(|flag| run(runner, &[name, flag]))
             .filter(|v| !v.trim().is_empty())
             .map(|v| v.trim().into());
         (name.into(), Tool { present, version })
@@ -451,6 +462,7 @@ mod tests {
                 ["iw", "reg", "get"] => "global\ncountry 00: DFS-UNSET\nphy#1 (self-managed)\ncountry US: DFS-FCC",
                 ["sh", "-c", "exec btmgmt --index 0 info <&1" | "exec btmgmt --index 1 info <&1"] => "hci1: Primary controller\n supported settings: powered br/edr le secure-conn\n current settings: powered le",
                 ["nmcli", "--version"] => "nmcli tool, version 1.30.0\n",
+                ["uxplay", "-v"] => "UxPlay version 1.74; for help, use option \"-h\"\n",
                 _ => return Err(std::io::Error::other("unavailable")),
             };
             Ok(CommandResult {
@@ -552,15 +564,21 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let root = root();
         let runner = Fake(AtomicUsize::new(0));
-        let nmcli = root.join("usr/bin/nmcli");
-        std::fs::write(&nmcli, "fake").unwrap();
-        std::fs::set_permissions(&nmcli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for tool in ["nmcli", "uxplay"] {
+            let path = root.join("usr/bin").join(tool);
+            std::fs::write(&path, "fake").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         std::fs::write(root.join("usr/bin/iw"), "not executable").unwrap();
         let tools = detect_tools(&runner, &root, std::ffi::OsStr::new("/usr/bin"));
         assert_eq!(tools["nmcli"].present, Some(true));
         assert_eq!(
             tools["nmcli"].version.as_deref(),
             Some("nmcli tool, version 1.30.0")
+        );
+        assert_eq!(
+            tools["uxplay"].version.as_deref(),
+            Some("UxPlay version 1.74; for help, use option \"-h\"")
         );
         assert_eq!(tools["iw"].present, Some(false));
         assert_eq!(tools["dnsmasq"].present, Some(false));
